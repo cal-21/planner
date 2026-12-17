@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Planner</title>
+  <meta name="description" content="Personal planner for 2027. Works offline. Data stays on this device.">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f5f5f2" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#161715" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Planner">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="format-detection" content="telephone=no">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/png" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/icon-192.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app">
+    <nav class="nav" id="nav" aria-label="Sections"></nav>
+    <div class="page">
+      <header class="topbar">
+        <div class="topbar-titles">
+          <h1 id="page-title">Planner</h1>
+          <p id="page-sub" class="page-sub"></p>
+        </div>
+        <div class="topbar-actions" id="top-actions"></div>
+        <a href="#settings" class="icon-btn settings-link" id="settings-link" aria-label="Settings"></a>
+      </header>
+      <main id="main" tabindex="-1"></main>
+    </div>
+  </div>
+
+  <dialog id="sheet" class="sheet" aria-labelledby="sheet-title"></dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <input type="file" id="file-json" accept="application/json,.json" hidden>
+  <input type="file" id="file-csv" accept=".csv,text/csv,text/plain" hidden>
+
+  <noscript><p class="noscript">This planner needs JavaScript switched on.</p></noscript>
+  <script src="app.js"></script>
+</body>
+</html>
