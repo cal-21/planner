@@ -870,6 +870,18 @@ dialog.sheet::backdrop { background: rgba(0, 0, 0, 0.4); }
 
 .noscript { padding: 24px; }
 
+.notice {
+  margin: 12px 0 4px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  font-size: 15px;
+}
+.notice p { margin: 0 0 10px; }
+.notice.is-warning { border-color: var(--danger); background: var(--danger-soft); }
+.notice-actions { display: flex; gap: 8px; justify-content: flex-end; }
+
 @media (prefers-reduced-motion: reduce) {
   * { animation: none !important; transition: none !important; }
 }

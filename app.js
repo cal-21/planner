@@ -1,11 +1,23 @@
 /* Planner 2027 — plain JavaScript, no dependencies, no network calls.
-   All data lives in localStorage under STORE_KEY. */
+   All data lives in localStorage under STORE_KEY.
+
+   Storage contract, so an update never loses data:
+   - STORE_KEY never changes.
+   - When the shape of stored data changes, bump SCHEMA and add a step to
+     migrate(). Data from any older schema is migrated on load.
+   - Before a migration is saved, the untouched stored text is copied to
+     BEFORE_UPDATE_KEY, and the user is told the migration happened.
+   - Stored data that cannot be read is never overwritten by a fresh start:
+     it is copied to UNREADABLE_KEY first and the user is told. */
 'use strict';
 
 (function () {
   const STORE_KEY = 'planner2027.data';
   const EXPORT_KEY = 'planner2027.lastExport';
-  const SCHEMA = 1;
+  const SCHEMA = 2; // 1: original. 2: debts stored as a numbered instalment schedule.
+  const BEFORE_UPDATE_KEY = 'planner2027.beforeUpdate';
+  const UNREADABLE_KEY = 'planner2027.unreadable';
+  const NOTICE_KEY = 'planner2027.notice';
   const APP_VERSION = '1.0.0';
   const COURSE_END = '2027-06-30';
 
@@ -152,14 +164,16 @@
   function normalize(d) {
     const out = emptyData();
     if (!d || typeof d !== 'object') return out;
-    for (const k of LIST_KEYS) if (Array.isArray(d[k])) out[k] = d[k];
+    for (const k of LIST_KEYS) if (Array.isArray(d[k])) out[k] = d[k].filter((x) => x && typeof x === 'object');
     out.settings = Object.assign(out.settings, d.settings || {});
     for (const e of out.entries) {
       if (!Array.isArray(e.doneDates)) e.doneDates = [];
       if (!e.section) e.section = 'personal';
       if (e.amountOverrides != null && (typeof e.amountOverrides !== 'object' || Array.isArray(e.amountOverrides))) delete e.amountOverrides;
     }
-    for (const debt of out.debts) migrateDebt(debt);
+    for (const debt of out.debts) {
+      try { migrateDebt(debt); } catch (err) { /* keep the record as it is */ }
+    }
     return out;
   }
 
@@ -207,15 +221,42 @@
     return d;
   }
 
+  const readKey = (key) => { try { return localStorage.getItem(key); } catch (err) { return null; } };
+  const writeKey = (key, value) => { try { localStorage.setItem(key, value); return true; } catch (err) { return false; } };
+  const readJSON = (key) => { try { return JSON.parse(readKey(key)); } catch (err) { return null; } };
+  const setNotice = (notice) => writeKey(NOTICE_KEY, JSON.stringify(Object.assign({ at: new Date().toISOString() }, notice)));
+
+  // Bring data from any older schema up to the current one.
+  function migrate(d) {
+    return normalize(d); // schema 1 -> 2: debts converted inside normalize()
+  }
+
   function load() {
-    let raw = null;
-    try { raw = localStorage.getItem(STORE_KEY); } catch (err) { /* storage blocked */ }
-    if (raw) {
-      try { return normalize(JSON.parse(raw)); } catch (err) { /* fall through */ }
+    const raw = readKey(STORE_KEY);
+    if (raw == null) {
+      const fresh = seed(emptyData());
+      persist(fresh);
+      return fresh;
     }
-    const fresh = seed(emptyData());
-    persist(fresh);
-    return fresh;
+    let parsed;
+    let d;
+    try {
+      parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not a planner record');
+      d = migrate(parsed);
+    } catch (err) {
+      // Keep the stored text exactly as it is and start empty in memory only.
+      // Nothing is written to STORE_KEY until the user makes a change.
+      if (readKey(UNREADABLE_KEY) == null) writeKey(UNREADABLE_KEY, JSON.stringify({ savedAt: new Date().toISOString(), raw }));
+      setNotice({ kind: 'unreadable' });
+      return emptyData();
+    }
+    const from = Number(parsed.schema) || 1;
+    if (from < SCHEMA) {
+      writeKey(BEFORE_UPDATE_KEY, JSON.stringify({ savedAt: new Date().toISOString(), fromSchema: from, toSchema: SCHEMA, raw }));
+      if (persist(d)) setNotice({ kind: 'migrated', from, to: SCHEMA });
+    }
+    return d;
   }
 
   function persist(d) {
@@ -407,6 +448,16 @@
     $('#nav').innerHTML = `<span class="nav-brand">Planner 2027</span>${links}<a href="#settings" class="nav-settings" ${route === 'settings' ? 'aria-current="page"' : ''}>${icon('settings')}<span>Settings</span></a>`;
   }
 
+  function noticeHTML() {
+    const n = readJSON(NOTICE_KEY);
+    if (!n || !n.kind) return '';
+    const when = n.at ? new Date(n.at).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' }) : '';
+    const text = n.kind === 'migrated'
+      ? `This update converted your saved data to the new format on ${when}. Debts now list each instalment. Nothing was removed, and a copy from before the update is kept in Settings, Backup.`
+      : `Saved data on this device could not be read on ${when}, so the planner opened empty. The saved data was not changed: a copy is kept in Settings, Backup.`;
+    return `<div class="notice ${n.kind === 'unreadable' ? 'is-warning' : ''}" role="status"><p>${esc(text)}</p><div class="notice-actions"><a class="btn small" href="#settings" data-scroll="backup">Backup</a><button type="button" class="btn small" data-action="dismiss-notice">OK</button></div></div>`;
+  }
+
   function render() {
     const route = currentRoute();
     const view = VIEWS[route]();
@@ -415,7 +466,7 @@
     $('#top-actions').innerHTML = view.actions || '';
     const main = $('#main');
     main.className = [view.wide ? 'wide' : '', route === 'week' ? 'is-week' : ''].join(' ').trim();
-    main.innerHTML = view.html;
+    main.innerHTML = noticeHTML() + view.html;
     document.title = `${view.title} · Planner`;
     $('#settings-link').hidden = route === 'settings';
     renderNav(route);
@@ -808,7 +859,7 @@
         </div>
       </section>
 
-      <section class="section">${sectionHead('Backup')}
+      <section class="section" id="backup">${sectionHead('Backup')}
         <div class="panel">
           <p>Everything is stored on this device only. Export a backup file regularly, and use it to move your data between your iPhone and your PC.</p>
           <div class="btn-row">
@@ -817,6 +868,8 @@
           </div>
           <p style="margin-top:12px">Last export: ${lastExport ? esc(new Date(lastExport).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })) : 'never'}</p>
         </div>
+        ${copyPanel(BEFORE_UPDATE_KEY, 'Copy from before the last update', 'The saved data exactly as it was before the app last converted it.')}
+        ${copyPanel(UNREADABLE_KEY, 'Unreadable data kept aside', 'Saved data this version could not read. It has not been changed.')}
       </section>
 
       <section class="section" id="csv">${sectionHead('Bank CSV import')}
@@ -869,6 +922,17 @@
         if (ui.scrollTo) { const el = document.getElementById(ui.scrollTo); ui.scrollTo = null; if (el) el.scrollIntoView(); }
       }
     };
+  }
+
+  function copyPanel(key, title, text) {
+    const copy = readJSON(key);
+    if (!copy || typeof copy.raw !== 'string') return '';
+    const when = new Date(copy.savedAt).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' });
+    return `<div class="panel"><h3>${esc(title)}</h3><p>${esc(text)} Kept ${esc(when)}.</p>
+      <div class="btn-row">
+        <button type="button" class="btn" data-action="copy-download" data-key="${key}">Download copy</button>
+        <button type="button" class="btn" data-action="copy-restore" data-key="${key}">Restore copy</button>
+      </div></div>`;
   }
 
   function txListHTML() {
@@ -1313,19 +1377,11 @@
      Export / import
      ================================================================ */
 
-  function exportData() {
-    const payload = { app: 'planner-2027', schema: SCHEMA, exportedAt: new Date().toISOString(), data };
-    const json = JSON.stringify(payload, null, 2);
-    const name = `planner-2027-backup-${dayStr(today())}.json`;
-    const blob = new Blob([json], { type: 'application/json' });
-    const standaloneIOS = window.navigator.standalone === true;
-    const done = () => {
-      try { localStorage.setItem(EXPORT_KEY, new Date().toISOString()); } catch (e) { /* ignore */ }
-      render();
-    };
-    // In an iPhone home-screen app, a share sheet ("Save to Files") is more
-    // reliable than a download link.
-    if (standaloneIOS && typeof File === 'function' && navigator.canShare) {
+  // Save a text file. In an iPhone home-screen app a share sheet ("Save to
+  // Files") is more reliable than a download link.
+  function saveFile(name, text, done) {
+    const blob = new Blob([text], { type: 'application/json' });
+    if (window.navigator.standalone === true && typeof File === 'function' && navigator.canShare) {
       const file = new File([blob], name, { type: 'application/json' });
       if (navigator.canShare({ files: [file] })) {
         navigator.share({ files: [file], title: name }).then(done).catch(() => {});
@@ -1339,7 +1395,42 @@
     a.click();
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 2000);
     done();
-    toast('Backup exported');
+  }
+
+  function exportData() {
+    const payload = { app: 'planner-2027', schema: SCHEMA, exportedAt: new Date().toISOString(), data };
+    saveFile(`planner-2027-backup-${dayStr(today())}.json`, JSON.stringify(payload, null, 2), () => {
+      writeKey(EXPORT_KEY, new Date().toISOString());
+      render();
+      toast('Backup exported');
+    });
+  }
+
+  function downloadCopy(key) {
+    const copy = readJSON(key);
+    if (!copy || typeof copy.raw !== 'string') return;
+    // The stored text is saved exactly as it was kept.
+    saveFile(`planner-2027-${key === UNREADABLE_KEY ? 'unreadable' : 'before-update'}-${String(copy.savedAt).slice(0, 10)}.json`, copy.raw, () => toast('Copy saved'));
+  }
+
+  function restoreCopy(key) {
+    const copy = readJSON(key);
+    if (!copy || typeof copy.raw !== 'string') return;
+    let restored;
+    try {
+      const parsed = JSON.parse(copy.raw);
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.entries)) throw new Error('bad');
+      restored = migrate(parsed);
+    } catch (err) {
+      toast('That copy cannot be read by this version. Download it instead.');
+      return;
+    }
+    if (!confirm('Replace everything on this device with this copy? Export a backup first if you want to keep what is here now.')) return;
+    data = restored;
+    save();
+    applyTheme();
+    render();
+    toast('Copy restored');
   }
 
   async function importJSON(file) {
@@ -1573,7 +1664,7 @@
     });
   }
 
-  let toastTimer = null;
+  var toastTimer = null; // var: toast() may run while data is still loading
   function toast(msg) {
     const el = $('#toast');
     if (!el) return;
@@ -1613,6 +1704,9 @@
       case 'add-goal': editGoal(null); break;
       case 'edit-goal': editGoal(id); break;
       case 'export': exportData(); break;
+      case 'dismiss-notice': try { localStorage.removeItem(NOTICE_KEY); } catch (err) { /* ignore */ } render(); break;
+      case 'copy-download': downloadCopy(el.dataset.key); break;
+      case 'copy-restore': restoreCopy(el.dataset.key); break;
       case 'import': $('#file-json').click(); break;
       case 'csv-pick': $('#file-csv').click(); break;
       case 'csv-import': importCSV(); break;
