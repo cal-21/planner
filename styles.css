@@ -19,7 +19,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
+  :root:not([data-theme]) {
     --bg: #161715;
     --surface: #1f201e;
     --surface-2: #2a2b28;
@@ -48,6 +48,51 @@
   --danger: #ff7b6f;
   --danger-soft: #3a2220;
   color-scheme: dark;
+}
+
+:root[data-theme="pink"] {
+  --bg: #fbf0f4;
+  --surface: #fffafc;
+  --surface-2: #f3e1e8;
+  --text: #2b1a21;
+  --muted: #765c66;
+  --line: #eed6df;
+  --accent: #a8386a;
+  --accent-ink: #ffffff;
+  --accent-soft: #f6e0ea;
+  --danger: #c42b1c;
+  --danger-soft: #fde6dc;
+  color-scheme: light;
+}
+
+:root[data-theme="beige"] {
+  --bg: #f3ede2;
+  --surface: #fbf8f2;
+  --surface-2: #e9e0cf;
+  --text: #2a251e;
+  --muted: #6c6255;
+  --line: #e0d5c2;
+  --accent: #85562a;
+  --accent-ink: #ffffff;
+  --accent-soft: #eee1cd;
+  --danger: #b8322a;
+  --danger-soft: #f8e2dc;
+  color-scheme: light;
+}
+
+:root[data-theme="green"] {
+  --bg: #edf5ef;
+  --surface: #fafdfb;
+  --surface-2: #dcece0;
+  --text: #1c2a21;
+  --muted: #5c6e62;
+  --line: #d3e5d8;
+  --accent: #2b7449;
+  --accent-ink: #ffffff;
+  --accent-soft: #d9eee0;
+  --danger: #b8322a;
+  --danger-soft: #f8e5e2;
+  color-scheme: light;
 }
 
 * { box-sizing: border-box; }
@@ -467,17 +512,52 @@ main.is-week { touch-action: pan-y; }
   display: flex;
   align-items: center;
   justify-content: space-between;
-  min-height: 44px;
+  gap: 12px;
+  width: 100%;
+  min-height: 48px;
   padding: 0 14px 0 16px;
+  border: 0;
   background: var(--accent-soft);
   color: var(--accent);
   font-weight: 700;
   font-size: 14px;
+  text-align: left;
 }
+.payday-mark span:last-child { font-weight: 600; }
 .key { margin: 8px 2px 0; font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 8px; }
 .key i { width: 12px; height: 12px; border-radius: 3px; background: var(--danger); display: inline-block; }
 
 .row-side { display: flex; align-items: center; gap: 8px; }
+
+/* A single date of a repeating entry with its own amount */
+.tag.accent { border-color: var(--accent); color: var(--accent); }
+.changed { color: var(--accent); font-weight: 600; }
+.amt.overridden { color: var(--accent); text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 4px; }
+.pay.before-payday .amt.overridden { color: var(--danger); }
+
+/* Debt instalments */
+.debt.is-done .card-title { color: var(--muted); }
+.debt .card-top .amt { font-weight: 700; white-space: nowrap; }
+.instalments { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+.inst {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 60px;
+  padding: 8px 10px 8px 16px;
+}
+.inst + .inst { border-top: 1px solid var(--line); }
+.inst-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.inst-title { font-weight: 600; font-size: 15px; }
+.inst-meta { font-size: 13.5px; color: var(--muted); }
+.inst .amt { font-weight: 600; white-space: nowrap; }
+.inst .btn.small { min-width: 72px; min-height: 40px; }
+.inst.is-overdue { background: var(--danger-soft); box-shadow: inset 4px 0 0 var(--danger); }
+.inst.is-overdue .inst-meta, .inst.is-overdue .amt, .inst.is-overdue .inst-title { color: var(--danger); }
+.inst.is-due .inst-meta { color: var(--text); font-weight: 600; }
+.inst.is-paid .inst-title, .inst.is-paid .amt { color: var(--muted); text-decoration: line-through; }
+.inst-more { border-top: 1px solid var(--line); }
+.inst-more summary { min-height: 48px; display: flex; align-items: center; padding: 0 16px; color: var(--accent); font-weight: 600; font-size: 15px; cursor: pointer; }
 
 /* ---------- Cards (jobs, projects, goals) ---------- */
 

@@ -157,8 +157,33 @@
     for (const e of out.entries) {
       if (!Array.isArray(e.doneDates)) e.doneDates = [];
       if (!e.section) e.section = 'personal';
+      if (e.amountOverrides != null && (typeof e.amountOverrides !== 'object' || Array.isArray(e.amountOverrides))) delete e.amountOverrides;
     }
+    for (const debt of out.debts) migrateDebt(debt);
     return out;
+  }
+
+  // Debts used to be stored as balance + next due date + instalments left.
+  // They are now a numbered schedule: first due date, number of instalments,
+  // and which instalment numbers are paid. Older records are converted once.
+  function migrateDebt(d) {
+    if (isDate(d.firstDue) && Number.isFinite(d.total)) {
+      if (!d.paid || typeof d.paid !== 'object') d.paid = {};
+      return d;
+    }
+    const inst = Number(d.instalment) || 0;
+    const bal = Number(d.balance) || 0;
+    const left = d.instalmentsLeft;
+    let total = left != null ? left : inst > 0 ? Math.ceil(bal / inst - 1e-9) : 1;
+    d.firstDue = isDate(d.nextDue) ? d.nextDue : dayStr(today());
+    d.paid = {};
+    if (left === 0 || total < 1) { total = 1; d.paid[1] = d.firstDue; }
+    d.total = total;
+    const last = round2(bal - (total - 1) * inst);
+    d.finalAmount = inst > 0 && left !== 0 && last > 0 && Math.abs(last - inst) > 0.005 ? last : null;
+    d.anchorDay = parts(dayNum(d.firstDue)).d;
+    delete d.nextDue; delete d.instalmentsLeft; delete d.balance;
+    return d;
   }
 
   function seed(d) {
@@ -321,17 +346,28 @@
     }
   }
 
-  function debtDates(d, to) {
+  // Every instalment of a debt, numbered from 1, with its due date and status.
+  function debtSchedule(d) {
     const out = [];
-    if (!isDate(d.nextDue)) return out;
-    const left = d.instalmentsLeft == null ? 120 : d.instalmentsLeft;
-    let n = dayNum(d.nextDue);
-    for (let i = 0; i < left && n <= to; i++) {
-      out.push(n);
+    if (!isDate(d.firstDue)) return out;
+    const total = clamp(Math.round(d.total || 1), 1, 600);
+    const t = today();
+    let n = dayNum(d.firstDue);
+    for (let k = 1; k <= total; k++) {
+      const amount = k === total && d.finalAmount != null ? d.finalAmount : Number(d.instalment) || 0;
+      const paidOn = (d.paid && d.paid[k]) || null;
+      out.push({ k, total, n, amount: round2(amount), paidOn, status: paidOn ? 'paid' : n < t ? 'overdue' : n === t ? 'due' : 'upcoming' });
       n = nextDebtDate(d, n);
     }
     return out;
   }
+
+  /* ---------- Per-date amounts on repeating entries ----------
+     A repeating entry keeps its usual amount in e.amount. A single date can
+     carry its own figure in e.amountOverrides[date]; nothing else changes. */
+
+  const overrideOf = (e, date) => (e.rule && e.amountOverrides && e.amountOverrides[date] != null ? e.amountOverrides[date] : null);
+  const amountOn = (e, date) => { const o = overrideOf(e, date); return o != null ? o : e.amount; };
 
   /* ================================================================
      Rendering
@@ -354,6 +390,7 @@
     weekStart: mondayOf(today()),
     weekAnim: '',
     jobFilter: 'all',
+    openDebts: new Set(),
     csv: null,
     txQuery: '',
     txLimit: 100,
@@ -397,15 +434,18 @@
     const bits = [];
     if (opts.showDate) bits.push(`<span class="${opts.overdue ? 'danger' : ''}">${esc(relDay(o.n))}</span>`);
     if (opts.countdown) bits.push(esc(inDays(o.n)));
-    if (e.time) bits.push(esc(e.endTime ? `${e.time}–${e.endTime}` : e.time));
+    if (e.time) bits.push(esc(e.endTime ? `${e.time}\u2013${e.endTime}` : e.time));
     if (e.rule) bits.push(esc(ruleLabel(e.rule)));
     if (opts.showSection !== false && e.section && e.section !== 'personal') bits.push(esc(SECTION_LABEL[e.section] || ''));
-    const amt = e.section === 'money' && e.amount != null
-      ? `<span class="amt ${e.flow === 'in' ? 'in' : ''}">${e.flow === 'in' ? '+' : ''}${esc(money(e.amount))}</span>`
+    const ov = e.section === 'money' ? overrideOf(e, o.date) : null;
+    const amount = e.section === 'money' ? amountOn(e, o.date) : null;
+    if (ov != null) bits.push(`<span class="changed">This date only, usually ${esc(e.amount != null ? money(e.amount) : 'not set')}</span>`);
+    const amt = amount != null
+      ? `<span class="amt ${e.flow === 'in' ? 'in' : ''} ${ov != null ? 'overridden' : ''}">${e.flow === 'in' ? '+' : ''}${esc(money(amount))}</span>`
       : '';
     return `<li class="row ${o.done ? 'is-done' : ''}">
       <button type="button" class="check" data-action="toggle" data-id="${e.id}" data-date="${o.date}" aria-pressed="${o.done}" aria-label="${o.done ? 'Mark not done' : 'Mark done'}: ${esc(e.title)}"><span></span></button>
-      <button type="button" class="row-main" data-action="edit-entry" data-id="${e.id}"><span class="row-title">${esc(e.title)}</span><span class="row-meta">${bits.join(' · ')}</span></button>
+      <button type="button" class="row-main" data-action="edit-entry" data-id="${e.id}" data-date="${o.date}"><span class="row-title">${esc(e.title)}${ov != null ? '<span class="tag accent">This date</span>' : ''}</span><span class="row-meta">${bits.join(' \u00b7 ')}</span></button>
       ${amt}
     </li>`;
   }
@@ -484,20 +524,21 @@
 
     const items = [];
     const fromEntry = (o) => {
-      if (o.e.payday && o.e.amount == null) {
-        items.push({ n: o.n, kind: 'payday', title: o.e.title, id: o.e.id });
-      } else if (o.e.amount != null && o.e.amount > 0) {
-        items.push({ n: o.n, kind: o.e.flow === 'in' ? 'in' : 'out', title: o.e.title, amount: o.e.amount, payday: !!o.e.payday, id: o.e.id, ref: 'entry', overdue: o.n < t });
+      const amount = amountOn(o.e, o.date);
+      const overridden = overrideOf(o.e, o.date) != null;
+      const base = { n: o.n, date: o.date, title: o.e.title, id: o.e.id, ref: 'entry', overridden, usual: o.e.amount == null ? null : o.e.amount };
+      if (amount != null && amount > 0) {
+        items.push(Object.assign(base, { kind: o.e.flow === 'in' ? 'in' : 'out', amount, payday: !!o.e.payday, overdue: o.n < t }));
+      } else if (o.e.payday) {
+        items.push(Object.assign(base, { kind: 'payday' }));
       }
     };
     overdueOneOffs(isMoney).forEach(fromEntry);
     occurrences(t, end, isMoney).filter((o) => !o.done).forEach(fromEntry);
     for (const d of data.debts) {
-      let balanceLeft = Number(d.balance) || 0;
-      for (const n of debtDates(d, end)) {
-        const amount = d.balance != null ? Math.min(Number(d.instalment) || 0, balanceLeft) : Number(d.instalment) || 0;
-        balanceLeft = round2(balanceLeft - amount);
-        if (amount > 0) items.push({ n, kind: 'out', title: d.name, amount, id: d.id, ref: 'debt', overdue: n < t });
+      for (const i of debtSchedule(d)) {
+        if (i.paidOn || i.n > end || !(i.amount > 0)) continue;
+        items.push({ n: i.n, kind: 'out', title: d.name, detail: `Instalment ${i.k} of ${i.total}`, amount: i.amount, id: d.id, ref: 'debt', overdue: i.n < t });
       }
     }
     const order = { in: 0, payday: 0, out: 1 };
@@ -532,15 +573,18 @@
     } else {
       due = `<ul class="list">${plan.items.map((it) => {
         if (it.kind === 'payday') {
-          return `<li class="payday-mark"><span>${esc(it.title)}</span><span>${esc(fmtDate(it.n))}</span></li>`;
+          return `<li><button type="button" class="payday-mark" data-action="edit-entry" data-id="${it.id}" data-date="${it.date}"><span>${esc(it.title)}</span><span>${esc(fmtDate(it.n))} \u00b7 Add amount</span></button></li>`;
         }
-        const action = it.ref === 'debt' ? `data-action="edit-debt" data-id="${it.id}"` : `data-action="edit-entry" data-id="${it.id}"`;
+        const action = it.ref === 'debt' ? `data-action="edit-debt" data-id="${it.id}"` : `data-action="edit-entry" data-id="${it.id}" data-date="${it.date}"`;
         const sign = it.kind === 'in' ? '+' : '';
         const leftTxt = haveAccounts ? `Left ${esc(money(it.left))}` : '';
-        const meta = `<span class="when">${esc(it.overdue ? 'Overdue, ' + fmtDate(it.n) : relDay(it.n))}</span>${it.kind === 'out' ? ` · Total ${esc(money(it.total))}` : ''}`;
+        const bits = [`<span class="when">${esc(it.overdue ? 'Overdue, due ' + fmtDate(it.n) : relDay(it.n))}</span>`];
+        if (it.detail) bits.push(esc(it.detail));
+        if (it.overridden) bits.push(`<span class="changed">This date only, usually ${esc(it.usual != null ? money(it.usual) : 'not set')}</span>`);
+        if (it.kind === 'out') bits.push(`Total ${esc(money(it.total))}`);
         return `<li class="pay ${it.beforePayday ? 'before-payday' : ''} ${it.kind === 'in' ? 'incoming' : ''}">
-          <button type="button" class="row-main" ${action}><span class="row-title">${esc(it.title)}</span><span class="row-meta">${meta}</span></button>
-          <div class="pay-nums"><span class="amt">${sign}${esc(money(it.amount))}</span><span class="left">${leftTxt}</span></div>
+          <button type="button" class="row-main" ${action}><span class="row-title">${esc(it.title)}${it.overridden ? '<span class="tag accent">This date</span>' : ''}</span><span class="row-meta">${bits.join(' \u00b7 ')}</span></button>
+          <div class="pay-nums"><span class="amt ${it.overridden ? 'overridden' : ''}">${sign}${esc(money(it.amount))}</span><span class="left">${leftTxt}</span></div>
         </li>`;
       }).join('')}</ul>`;
       const keys = [];
@@ -559,15 +603,8 @@
       : empty('No accounts yet. Tap Add account and type in each balance from your banking app.');
 
     const debts = data.debts.length
-      ? `<ul class="list">${data.debts.map((d) => {
-        const paidOff = d.instalmentsLeft === 0 || (d.balance != null && d.balance <= 0);
-        const meta = paidOff
-          ? ['Paid off']
-          : [`${money(Number(d.instalment) || 0)} ${(DEBT_FREQ_LABEL[d.frequency] || '').toLowerCase()}`, isDate(d.nextDue) ? `next ${fmtDate(dayNum(d.nextDue))}` : 'no due date', d.instalmentsLeft != null ? `${d.instalmentsLeft} left` : ''];
-        return `<li class="row ${paidOff ? 'is-done' : ''}"><button type="button" class="row-main no-check" data-action="edit-debt" data-id="${d.id}"><span class="row-title">${esc(d.name)}</span><span class="row-meta">${esc(meta.filter(Boolean).join(' · '))}</span></button>
-          <div class="row-side"><span class="amt">${esc(money(Number(d.balance) || 0))}</span>${paidOff ? '' : `<button type="button" class="btn small" data-action="pay-debt" data-id="${d.id}" aria-label="Record one instalment paid for ${esc(d.name)}">Paid</button>`}</div></li>`;
-      }).join('')}</ul>`
-      : empty('No debts yet. Tap Add debt and enter the balance, instalment and next due date.');
+      ? `<ul class="cards">${data.debts.map(debtCard).join('')}</ul>`
+      : empty('No debts yet. Tap Add debt and enter the instalment amount, how many instalments there are and when the first is due.');
 
     const html = `
       ${figures}
@@ -576,6 +613,45 @@
       <section class="section">${sectionHead('Debts', addButton('add-debt', 'Add debt'))}${debts}</section>
       ${data.transactions.length ? `<section class="section">${sectionHead('Bank transactions')}<p class="empty">${data.transactions.length} imported transactions. <a href="#settings" data-scroll="csv">View in Settings</a></p></section>` : ''}`;
     return { title: 'Money', html };
+  }
+
+  function instalmentRow(d, i) {
+    const due = fmtDate(i.n);
+    let meta;
+    if (i.status === 'paid') meta = `Due ${due} \u00b7 Paid ${fmtDate(dayNum(i.paidOn))}`;
+    else if (i.status === 'overdue') meta = `Due ${due} \u00b7 Overdue by ${today() - i.n} ${today() - i.n === 1 ? 'day' : 'days'}`;
+    else if (i.status === 'due') meta = 'Due today';
+    else meta = `Due ${due} \u00b7 ${inDays(i.n)}`;
+    const label = `Instalment ${i.k} of ${i.total}`;
+    return `<li class="inst is-${i.status}">
+      <div class="inst-main"><span class="inst-title">${label}</span><span class="inst-meta">${esc(meta)}</span></div>
+      <span class="amt">${esc(money(i.amount))}</span>
+      <button type="button" class="btn small" data-action="debt-toggle" data-id="${d.id}" data-k="${i.k}" aria-pressed="${i.status === 'paid'}" aria-label="${i.status === 'paid' ? 'Mark not paid' : 'Mark paid'}: ${esc(d.name)}, ${label}">${i.status === 'paid' ? 'Undo' : 'Paid'}</button>
+    </li>`;
+  }
+
+  function debtCard(d) {
+    const sched = debtSchedule(d);
+    const unpaid = sched.filter((i) => !i.paidOn);
+    const overdue = unpaid.filter((i) => i.status === 'overdue');
+    const left = round2(unpaid.reduce((s, i) => s + i.amount, 0));
+    const next = unpaid[0];
+    let status;
+    if (!next) status = '<div class="card-line">Paid off</div>';
+    else if (overdue.length) status = `<div class="card-line danger-text">${overdue.length} overdue \u00b7 instalment ${overdue[0].k} was due ${esc(fmtDate(overdue[0].n))}</div>`;
+    else status = `<div class="card-line">Next: instalment ${next.k} of ${next.total}, ${esc(relDay(next.n))}, ${esc(money(next.amount))}</div>`;
+    const rows = sched.map((i) => instalmentRow(d, i)).join('');
+    const list = sched.length > 6
+      ? `<details class="inst-more" data-debt="${d.id}" ${ui.openDebts.has(d.id) ? 'open' : ''}><summary>All ${sched.length} instalments</summary><ol class="instalments">${rows}</ol></details>`
+      : `<ol class="instalments">${rows}</ol>`;
+    return `<li class="card debt ${next ? '' : 'is-done'}">
+      <button type="button" class="card-btn" data-action="edit-debt" data-id="${d.id}">
+        <div class="card-top"><span class="card-title">${esc(d.name)}</span><span class="amt">${esc(money(left))} left</span></div>
+        <div class="card-line">${sched.length - unpaid.length} of ${sched.length} paid \u00b7 ${esc(money(Number(d.instalment) || 0))} ${esc((DEBT_FREQ_LABEL[d.frequency] || '').toLowerCase())}</div>
+        ${status}
+      </button>
+      ${list}
+    </li>`;
   }
 
   /* ---------- Jobs ---------- */
@@ -725,7 +801,7 @@
         <div class="panel">
           <div class="setting"><label for="set-theme">Theme</label>
             <select id="set-theme" data-setting="theme">
-              ${[['system', 'Match system'], ['light', 'Light'], ['dark', 'Dark']].map(([v, l]) => `<option value="${v}" ${data.settings.theme === v ? 'selected' : ''}>${l}</option>`).join('')}
+              ${THEMES.map(([v, l]) => `<option value="${v}" ${data.settings.theme === v ? 'selected' : ''}>${l}</option>`).join('')}
             </select></div>
           <div class="setting"><label for="set-currency">Currency symbol</label>
             <input id="set-currency" type="text" maxlength="4" data-setting="currency" value="${esc(data.settings.currency)}" autocomplete="off"></div>
@@ -808,6 +884,8 @@
     ${rows.length > shown.length ? `<button type="button" class="link-btn" data-action="tx-more">Show more (${rows.length - shown.length} hidden)</button>` : ''}`;
   }
 
+  const THEMES = [['system', 'Match system'], ['light', 'Light'], ['dark', 'Dark'], ['pink', 'Pink'], ['beige', 'Beige'], ['green', 'Pastel green']];
+
   const VIEWS = { today: viewToday, week: viewWeek, money: viewMoney, jobs: viewJobs, course: viewCourse, projects: viewProjects, goals: viewGoals, settings: viewSettings };
 
   /* ================================================================
@@ -880,7 +958,7 @@
 
   let sheetReturnFocus = null;
 
-  function openForm({ title, fields, values = {}, onSave, onDelete, deleteLabel }) {
+  function openForm({ title, fields, values = {}, onSave, onDelete, deleteLabel, extra }) {
     const dlg = $('#sheet');
     sheetReturnFocus = document.activeElement;
     dlg.innerHTML = `<form class="sheet-form" novalidate>
@@ -892,6 +970,7 @@
       <div class="sheet-body">
         <p class="form-error" id="form-error" hidden></p>
         ${fields.map((f) => fieldHTML(f, values)).join('')}
+        ${extra ? `<button type="button" class="btn wide" data-sheet="extra">${esc(extra.label)}</button>` : ''}
         ${onDelete ? `<button type="button" class="btn danger wide" data-sheet="delete">${esc(deleteLabel || 'Delete')}</button>` : ''}
       </div>
     </form>`;
@@ -926,6 +1005,7 @@
       render();
     });
     $('[data-sheet="cancel"]', form).addEventListener('click', closeSheet);
+    if (extra) $('[data-sheet="extra"]', form).addEventListener('click', () => { closeSheet(); extra.onClick(); });
     if (onDelete) {
       $('[data-sheet="delete"]', form).addEventListener('click', () => {
         if (!confirm('Delete this? It cannot be undone.')) return;
@@ -958,7 +1038,7 @@
 
   function entryFields(existing) {
     return [
-      existing && existing.rule ? { type: 'note', name: '_note', text: 'This entry repeats. Changes apply to every occurrence.' } : null,
+      existing && existing.rule ? { type: 'note', name: '_note', text: 'This entry repeats. Changes apply to every occurrence.' + (existing.amountOverrides && Object.keys(existing.amountOverrides).length ? ` ${Object.keys(existing.amountOverrides).length} ${Object.keys(existing.amountOverrides).length === 1 ? 'date has its own amount and keeps it' : 'dates have their own amounts and keep them'}.` : '') } : null,
       { name: 'title', label: 'Title', type: 'text', required: true },
       { name: 'section', label: 'Section', type: 'select', options: ENTRY_SECTIONS },
       { name: 'repeat', label: 'Repeat', type: 'select', options: FREQS },
@@ -1011,6 +1091,7 @@
     if (v.repeat === 'none') {
       e.date = v.date;
       e.rule = null;
+      delete e.amountOverrides;
       e.done = !!v.done;
       e.doneDates = [];
     } else {
@@ -1029,7 +1110,7 @@
       e.flow = v.flow === 'in' ? 'in' : 'out';
       e.payday = e.flow === 'in' && !!v.payday;
     } else {
-      delete e.amount; delete e.flow; delete e.payday;
+      delete e.amount; delete e.flow; delete e.payday; delete e.amountOverrides;
     }
     return e;
   }
@@ -1090,26 +1171,55 @@
     });
   }
 
+  // Edit one date of a repeating money entry without touching the series.
+  function editOccurrence(id, date) {
+    const e = find('entries', id);
+    if (!e) return;
+    const when = fmtDate(dayNum(date), true);
+    openForm({
+      title: `${e.title}, ${when}`,
+      fields: [
+        { type: 'note', name: '_note', text: `This changes ${when} only. Every other date keeps the usual amount (${e.amount != null ? money(e.amount) : 'not set'}).` },
+        { name: 'amount', label: 'Amount on this date', type: 'money', placeholder: e.amount != null ? e.amount.toFixed(2) : '0.00', hint: 'Leave blank to use the usual amount.', check: (val) => (val != null && val < 0 ? 'Enter the amount without a minus sign.' : null) }
+      ],
+      values: { amount: overrideOf(e, date) },
+      onSave(v) {
+        if (v.amount == null) {
+          if (e.amountOverrides) {
+            delete e.amountOverrides[date];
+            if (!Object.keys(e.amountOverrides).length) delete e.amountOverrides;
+          }
+        } else {
+          e.amountOverrides = Object.assign({}, e.amountOverrides, { [date]: round2(v.amount) });
+        }
+      },
+      extra: { label: 'Edit every repeat instead', onClick: () => editEntry(id) }
+    });
+  }
+
   function editDebt(id) {
     const d = id ? find('debts', id) : null;
     openForm({
       title: d ? 'Edit debt' : 'New debt',
       fields: [
-        { name: 'name', label: 'Name', type: 'text', required: true },
-        { name: 'balance', label: 'Balance owed', type: 'money', required: true },
-        { name: 'instalment', label: 'Instalment amount', type: 'money', required: true },
-        { name: 'nextDue', label: 'Next due date', type: 'date', required: true },
+        { name: 'name', label: 'Name', type: 'text', required: true, placeholder: 'e.g. Klarna, trainers' },
+        { name: 'instalment', label: 'Instalment amount', type: 'money', required: true, check: (val) => (val != null && val <= 0 ? 'Instalment amount must be more than 0.' : null) },
+        { name: 'total', label: 'Number of instalments', type: 'number', min: 1, max: 600, step: 1, required: true, check: (val) => (val != null && (val < 1 || val > 600 || val % 1) ? 'Number of instalments must be a whole number from 1 to 600.' : null) },
+        { name: 'firstDue', label: 'First instalment due', type: 'date', required: true },
         { name: 'frequency', label: 'Frequency', type: 'select', options: DEBT_FREQS },
-        { name: 'instalmentsLeft', label: 'Instalments left', type: 'number', min: 0, step: 1, check: (val) => (val != null && (val < 0 || val % 1) ? 'Instalments left must be a whole number.' : null) }
-      ],
-      values: d || { name: '', balance: null, instalment: null, nextDue: dayStr(today()), frequency: 'monthly', instalmentsLeft: null },
+        d ? null : { name: 'alreadyPaid', label: 'Instalments already paid', type: 'number', min: 0, step: 1, hint: 'These are marked paid on their due dates.', check: (val, all) => (val != null && (val < 0 || val % 1 || (all.total && val > all.total)) ? 'Already paid must be a whole number, no more than the number of instalments.' : null) },
+        { name: 'finalAmount', label: 'Last instalment amount (optional)', type: 'money', hint: 'Only if the last instalment is a different amount.' }
+      ].filter(Boolean),
+      values: d || { name: '', instalment: null, total: null, firstDue: dayStr(today()), frequency: 'monthly', alreadyPaid: 0, finalAmount: null },
       onSave(v) {
-        const rec = d || { id: uid() };
+        const rec = d || { id: uid(), paid: {} };
         Object.assign(rec, {
-          name: v.name, balance: round2(v.balance), instalment: round2(v.instalment), nextDue: v.nextDue, frequency: v.frequency,
-          instalmentsLeft: v.instalmentsLeft == null ? null : Math.round(v.instalmentsLeft),
-          anchorDay: parts(dayNum(v.nextDue)).d
+          name: v.name, instalment: round2(v.instalment), total: Math.round(v.total), firstDue: v.firstDue, frequency: v.frequency,
+          finalAmount: v.finalAmount == null ? null : round2(v.finalAmount), anchorDay: parts(dayNum(v.firstDue)).d
         });
+        if (!rec.paid || typeof rec.paid !== 'object') rec.paid = {};
+        if (!d && v.alreadyPaid) for (const i of debtSchedule(rec).slice(0, v.alreadyPaid)) rec.paid[i.k] = dayStr(i.n);
+        for (const k of Object.keys(rec.paid)) if (Number(k) > rec.total) delete rec.paid[k];
         if (!d) data.debts.push(rec);
       },
       onDelete: d ? () => removeById('debts', d.id) : null,
@@ -1117,17 +1227,15 @@
     });
   }
 
-  function payDebt(id) {
+  function toggleInstalment(id, k) {
     const d = find('debts', id);
     if (!d) return;
-    const amount = Math.min(Number(d.instalment) || 0, Number(d.balance) || 0);
-    if (!confirm(`Record a ${money(amount)} instalment paid for ${d.name}?`)) return;
-    d.balance = round2((Number(d.balance) || 0) - amount);
-    if (d.instalmentsLeft != null) d.instalmentsLeft = Math.max(0, d.instalmentsLeft - 1);
-    if (isDate(d.nextDue)) d.nextDue = dayStr(nextDebtDate(d, dayNum(d.nextDue)));
+    if (!d.paid || typeof d.paid !== 'object') d.paid = {};
+    const wasPaid = !!d.paid[k];
+    if (wasPaid) delete d.paid[k]; else d.paid[k] = dayStr(today());
     save();
     render();
-    toast(`${d.name}: ${money(d.balance)} left`);
+    toast(`${d.name}: instalment ${k} ${wasPaid ? 'marked not paid' : 'marked paid'}`);
   }
 
   function editJob(id) {
@@ -1453,15 +1561,15 @@
      Theme, toast, events, startup
      ================================================================ */
 
+  const THEME_BG = { light: '#f5f5f2', dark: '#161715', pink: '#fbf0f4', beige: '#f3ede2', green: '#edf5ef' };
+
   function applyTheme() {
     const t = data.settings.theme;
     const root = document.documentElement;
-    if (t === 'light' || t === 'dark') root.setAttribute('data-theme', t); else root.removeAttribute('data-theme');
-    const metas = $$('meta[name="theme-color"]');
-    const colours = { light: '#f5f5f2', dark: '#161715' };
-    metas.forEach((m, i) => {
-      if (t === 'light' || t === 'dark') m.setAttribute('content', colours[t]);
-      else m.setAttribute('content', i === 0 ? colours.light : colours.dark);
+    const named = Object.prototype.hasOwnProperty.call(THEME_BG, t);
+    if (named) root.setAttribute('data-theme', t); else root.removeAttribute('data-theme');
+    $$('meta[name="theme-color"]').forEach((m, i) => {
+      m.setAttribute('content', named ? THEME_BG[t] : i === 0 ? THEME_BG.light : THEME_BG.dark);
     });
   }
 
@@ -1484,7 +1592,11 @@
     switch (action) {
       case 'toggle': toggleDone(id, date); break;
       case 'add-entry': editEntry(null, { date, section }); break;
-      case 'edit-entry': editEntry(id); break;
+      case 'edit-entry': {
+        const e = find('entries', id);
+        if (e && e.rule && e.section === 'money' && date) editOccurrence(id, date); else editEntry(id);
+        break;
+      }
       case 'week-prev': shiftWeek(-1); break;
       case 'week-next': shiftWeek(1); break;
       case 'week-today': ui.weekStart = mondayOf(today()); render(); break;
@@ -1492,7 +1604,7 @@
       case 'edit-account': editAccount(id); break;
       case 'add-debt': editDebt(null); break;
       case 'edit-debt': editDebt(id); break;
-      case 'pay-debt': payDebt(id); break;
+      case 'debt-toggle': toggleInstalment(id, Number(el.dataset.k)); break;
       case 'add-job': editJob(null); break;
       case 'edit-job': editJob(id); break;
       case 'job-filter': ui.jobFilter = el.dataset.value; render(); break;
@@ -1571,6 +1683,13 @@
     if (ev.key === 'ArrowRight') shiftWeek(1);
   });
 
+  document.addEventListener('toggle', (ev) => {
+    const el = ev.target;
+    if (el.matches && el.matches('details[data-debt]')) {
+      if (el.open) ui.openDebts.add(el.dataset.debt); else ui.openDebts.delete(el.dataset.debt);
+    }
+  }, true);
+
   $('#sheet').addEventListener('cancel', () => setTimeout(closeSheet, 0));
 
   window.addEventListener('hashchange', () => { closeSheet(); render(); window.scrollTo(0, 0); });
@@ -1607,6 +1726,6 @@
     version: APP_VERSION,
     occurrences: (from, to) => occurrences(dayNum(from), dayNum(to)).map((o) => ({ title: o.e.title, date: o.date, time: o.e.time || '' })),
     goToWeek: (dateStr) => { ui.weekStart = mondayOf(dayNum(dateStr)); location.hash = '#week'; render(); },
-    moneyPlan: () => moneyPlan().items.map((i) => ({ date: dayStr(i.n), kind: i.kind, title: i.title, amount: i.amount, total: i.total, left: i.left, beforePayday: i.beforePayday }))
+    moneyPlan: () => moneyPlan().items.map((i) => ({ date: dayStr(i.n), kind: i.kind, title: i.title, detail: i.detail || '', amount: i.amount, overridden: !!i.overridden, overdue: !!i.overdue, total: i.total, left: i.left, beforePayday: i.beforePayday }))
   };
 })();
