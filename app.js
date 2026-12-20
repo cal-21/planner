@@ -14,11 +14,11 @@
 (function () {
   const STORE_KEY = 'planner2027.data';
   const EXPORT_KEY = 'planner2027.lastExport';
-  const SCHEMA = 2; // 1: original. 2: debts stored as a numbered instalment schedule.
+  const SCHEMA = 3; // 2: debt schedules. 3: optional balance timestamps and owed accounts.
   const BEFORE_UPDATE_KEY = 'planner2027.beforeUpdate';
   const UNREADABLE_KEY = 'planner2027.unreadable';
   const NOTICE_KEY = 'planner2027.notice';
-  const APP_VERSION = '1.0.0';
+  const APP_VERSION = '1.1.0';
   const COURSE_END = '2027-06-30';
 
   /* ================================================================
@@ -228,7 +228,12 @@
 
   // Bring data from any older schema up to the current one.
   function migrate(d) {
-    return normalize(d); // schema 1 -> 2: debts converted inside normalize()
+    const next = normalize(d); // schema 1 -> 2: debts converted inside normalize()
+    // Old balances have no reliable date. Keep all values and inclusion choices.
+    if ((Number(d.schema) || 1) < 3) {
+      next.accounts = next.accounts.map(a => ({ ...a, balanceAt: null }));
+    }
+    return next;
   }
 
   function load() {
@@ -253,8 +258,9 @@
     }
     const from = Number(parsed.schema) || 1;
     if (from < SCHEMA) {
-      writeKey(BEFORE_UPDATE_KEY, JSON.stringify({ savedAt: new Date().toISOString(), fromSchema: from, toSchema: SCHEMA, raw }));
-      if (persist(d)) setNotice({ kind: 'migrated', from, to: SCHEMA });
+      const backedUp = writeKey(BEFORE_UPDATE_KEY, JSON.stringify({ savedAt: new Date().toISOString(), fromSchema: from, toSchema: SCHEMA, raw }));
+      if (backedUp && persist(d)) setNotice({ kind: 'migrated', from, to: SCHEMA });
+      else if (!backedUp) toast('Could not back up this update. Export your data before editing.');
     }
     return d;
   }
@@ -453,7 +459,7 @@
     if (!n || !n.kind) return '';
     const when = n.at ? new Date(n.at).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' }) : '';
     const text = n.kind === 'migrated'
-      ? `This update converted your saved data to the new format on ${when}. Debts now list each instalment. Nothing was removed, and a copy from before the update is kept in Settings, Backup.`
+      ? `Your planner was updated on ${when}. You can now update several balances at once in Money. A copy from before the update is in Settings, Backup.`
       : `Saved data on this device could not be read on ${when}, so the planner opened empty. The saved data was not changed: a copy is kept in Settings, Backup.`;
     return `<div class="notice ${n.kind === 'unreadable' ? 'is-warning' : ''}" role="status"><p>${esc(text)}</p><div class="notice-actions"><a class="btn small" href="#settings" data-scroll="backup">Backup</a><button type="button" class="btn small" data-action="dismiss-notice">OK</button></div></div>`;
   }
@@ -569,7 +575,7 @@
     const t = today();
     const end = t + 30;
     const isMoney = (e) => e.section === 'money';
-    const counted = data.accounts.filter((a) => a.include);
+    const counted = data.accounts.filter((a) => a.include && a.type !== 'owed');
     const start = round2(counted.reduce((s, a) => s + (Number(a.balance) || 0), 0));
     const nextPay = upcoming(t, 1, (e) => isMoney(e) && e.payday)[0] || null;
 
@@ -648,10 +654,12 @@
       ? `<ul class="list">${data.accounts.map((a) => {
         const meta = [ACCOUNT_TYPES[a.type] || a.type];
         if (a.limit != null) meta.push(`Limit ${money(a.limit)}`);
-        if (!a.include) meta.push('Not counted');
+        if (a.type === 'owed') meta.push('Outside forecast');
+        else if (!a.include) meta.push('Not counted');
+        if (a.balanceAt && Number.isFinite(Date.parse(a.balanceAt))) meta.push('Updated ' + new Date(a.balanceAt).toLocaleString('en-GB', { day:'numeric', month:'short', hour:'2-digit', minute:'2-digit' }));
         return `<li class="row"><button type="button" class="row-main no-check" data-action="edit-account" data-id="${a.id}"><span class="row-title">${esc(a.name)}</span><span class="row-meta">${esc(meta.join(' · '))}</span></button><span class="amt">${esc(money(Number(a.balance) || 0))}</span></li>`;
       }).join('')}</ul>`
-      : empty('No accounts yet. Tap Add account and type in each balance from your banking app.');
+      : empty('Use Update balances to add several accounts at once.');
 
     const debts = data.debts.length
       ? `<ul class="cards">${data.debts.map(debtCard).join('')}</ul>`
@@ -663,7 +671,7 @@
       <section class="section">${sectionHead('Accounts', addButton('add-account', 'Add account'))}${accounts}</section>
       <section class="section">${sectionHead('Debts', addButton('add-debt', 'Add debt'))}${debts}</section>
       ${data.transactions.length ? `<section class="section">${sectionHead('Bank transactions')}<p class="empty">${data.transactions.length} imported transactions. <a href="#settings" data-scroll="csv">View in Settings</a></p></section>` : ''}`;
-    return { title: 'Money', html };
+    return { title: 'Money', html, actions: '<button type="button" class="btn primary quick-open" data-action="quick-balances">Update balances</button>' };
   }
 
   function instalmentRow(d, i) {
@@ -1210,8 +1218,186 @@
 
   /* ---------- Account, debt, job, project, goal forms ---------- */
 
-  const ACCOUNT_TYPES = { current: 'Current account', savings: 'Savings', credit: 'Credit card', cash: 'Cash', other: 'Other' };
+  const ACCOUNT_TYPES = { current: 'Current account', savings: 'Savings', credit: 'Credit card', owed: 'Card or pay later', cash: 'Cash', other: 'Other' };
   const DEBT_FREQ_LABEL = Object.fromEntries(DEBT_FREQS);
+
+  // Keep account names and values on this device. Blank inputs mean "leave as is".
+  function balanceValue(text, owed) {
+    let s = text.trim().replace(/\u2212/g, '-');
+    if (!s) return null;
+    s = s.replace(/^(-?)£\s*/, '$1');
+    if (/^-?\d{1,3}(,\d{3})+(\.\d{1,2})?$/.test(s)) s = s.replace(/,/g, '');
+    else if (/^-?\d*,\d{1,2}$/.test(s)) s = s.replace(',', '.');
+    if (!/^-?(?:\d+(?:\.\d{1,2})?|\.\d{1,2})$/.test(s)) return NaN;
+    const n = Number(s);
+    if (Math.abs(n) >= 1e10 || (owed && n < 0)) return NaN;
+    return round2(n);
+  }
+
+  const accountKey = s => String(s).trim().toLowerCase().replace(/\s+/g, ' ');
+  function balanceNames(text) {
+    const lines = text.trim().split(/\r?\n/);
+    if (lines.length !== 2) return null;
+    const groups = lines.map(line => line.split(',').map(name => name.trim()).filter(Boolean));
+    const names = groups.flat();
+    if (groups.some(g => !g.length || g.length > 12) || names.some(n => n.length > 55) ||
+        new Set(names.map(accountKey)).size !== names.length) return null;
+    return groups;
+  }
+
+  function balanceChanges(accounts, rows, stamp) {
+    const copy = accounts.slice();
+    const names = new Set(copy.map(a => accountKey(a.name)));
+    let changes = 0;
+    for (const row of rows) {
+      const prev = accounts[row.index];
+      const name = prev ? prev.name : row.name.trim();
+      const value = balanceValue(row.text, row.owed);
+      if (value === null && (prev || !name)) continue;
+      if (!name) return { row, field:'name', message:'Add a name for this balance.' };
+      if (!prev && names.has(accountKey(name))) return { row, field:'name', message:'This account already exists. Update its existing row or use a unique name.' };
+      if (!Number.isFinite(value)) return { row, message: row.owed ?
+        'Enter the amount owed as zero or more, with up to two decimal places.' :
+        'Enter a balance with up to two decimal places.' };
+      if (prev) {
+        copy[row.index] = { ...prev, balance:value, balanceAt:stamp };
+      } else {
+        names.add(accountKey(name));
+        copy.push({ id:uid(), name, balance:value, type:row.owed ? 'owed' : 'current', include:!row.owed, limit:null, balanceAt:stamp });
+      }
+      changes++;
+    }
+    return { accounts:copy, changes };
+  }
+
+  function openBalances() {
+    const dlg = $('#sheet');
+    const original = readKey(STORE_KEY);
+    sheetReturnFocus = document.activeElement;
+    let serial = 0;
+    const rowHTML = (index, owed) => {
+      const a = data.accounts[index];
+      const id = 'qb-' + (++serial);
+      const label = a ? esc(a.name) : owed ? 'Card or plan' : 'Account name';
+      const current = a && Number.isFinite(a.balance) ? a.balance.toFixed(2) : '';
+      const meta = !a ? '' : a.type === 'owed' ? 'Owed' : a.include ? 'Counted' : 'Not counted';
+      return `<div class="qb-row" data-index="${index}" data-owed="${owed ? 1 : 0}">
+        ${a ? `<label for="${id}">${label}<small>${meta} · ${esc(money(a.balance))}</small></label>` :
+          `<input type="text" class="qb-name" maxlength="55" placeholder="${label}" aria-label="${label} ${serial}" autocomplete="off" autocorrect="off" spellcheck="false">`}
+        ${owed ? '' : `<button type="button" class="qb-sign" aria-label="Change sign for ${label}" aria-controls="${id}">±</button>`}
+        <input type="text" class="qb-value" inputmode="decimal" enterkeyhint="next" autocomplete="off" id="${id}"
+          aria-label="${label} balance" placeholder="${esc(current || '0.00')}">
+      </div>`;
+    };
+    const group = owed => {
+      const existing = data.accounts.map((a,i) => ({a,i})).filter(({a}) =>
+        (a.type === 'owed' || (a.type === 'credit' && !a.include && a.balance >= 0)) === owed);
+      let rows = existing.map(({i}) => rowHTML(i,owed)).join('');
+      for (let i = existing.length; i < 3; i++) rows += rowHTML(-1,owed);
+      return `<fieldset class="qb-group"><legend>${owed ? 'What you owe' : 'Account balances'}</legend>
+        <p>${owed ? 'Enter the amount outstanding. Only scheduled repayments affect the forecast.' :
+          'New accounts count towards your forecast. Tap ± for an overdraft.'}</p>
+        <div class="qb-rows">${rows}</div>
+        <button type="button" class="link-btn" data-more="${owed ? 'owed' : 'cash'}">+ ${owed ? 'Card or plan' : 'Account'}</button></fieldset>`;
+    };
+
+    dlg.innerHTML = `<form class="sheet-form qb-form" novalidate autocomplete="off">
+      <div class="sheet-head"><button type="button" class="btn-text" data-cancel>Cancel</button>
+        <h2 id="sheet-title" autofocus tabindex="-1">Balances</h2>
+        <button type="submit" class="btn-text strong">Save</button></div>
+      <div class="sheet-body"><div class="form-error" role="alert" hidden></div>
+        <p class="qb-intro">Enter amounts in ${esc(data.settings.currency || 'your currency')}. Leave saved balances blank to keep them. Enter 0 to clear one.</p>
+        <details class="qb-setup"><summary>Paste account names</summary>
+          <label for="qb-names">First line for accounts, second for cards and payment plans. Separate names with commas.</label>
+          <textarea id="qb-names" rows="2" maxlength="1500" autocomplete="off" autocorrect="off" spellcheck="false"
+            placeholder="Current, Savings&#10;Card, Pay later"></textarea>
+          <button type="button" class="btn wide" data-fill>Fill names</button>
+          <p role="status" hidden></p>
+        </details>
+        ${group(false)}${group(true)}
+        <button class="btn primary wide" type="submit">Save balances</button></div></form>`;
+    const form = $('form', dlg);
+    const alert = $('.form-error',form);
+    $('[data-cancel]',form).addEventListener('click',closeSheet);
+    $('[data-fill]',form).addEventListener('click', () => {
+      const setup = $('.qb-setup',form);
+      const msg = $('p',setup);
+      const groups = balanceNames($('#qb-names',setup).value);
+      if (!groups) {
+        msg.hidden = false;
+        msg.textContent = 'Paste two lines with up to 12 different names on each line.';
+        return;
+      }
+      const known = new Set([...data.accounts.map(a => accountKey(a.name)), ...$$('.qb-name',form).map(i => accountKey(i.value))]);
+      const lists = $$('.qb-rows',form);
+      let added = 0;
+      groups.forEach((names,i) => {
+        const list = lists[i];
+        for (const name of names) {
+          if (known.has(accountKey(name))) continue;
+          let input = $$('.qb-name',list).find(el => !el.value.trim() && !$('.qb-value',el.parentElement).value.trim());
+          if (!input) {
+            list.insertAdjacentHTML('beforeend',rowHTML(-1,i === 1));
+            input = $('.qb-name',list.lastElementChild);
+          }
+          input.value = name;
+          added++;
+        }
+      });
+      setup.open = false;
+      msg.hidden = true;
+      alert.hidden = true;
+      $('#qb-names',setup).value = '';
+      toast(added ? 'Names added. Enter their balances and save.' : 'These names are already listed.');
+    });
+    for (const b of $$('[data-more]',form)) b.addEventListener('click', () => {
+      const list = b.previousElementSibling;
+      list.insertAdjacentHTML('beforeend',rowHTML(-1,b.dataset.more === 'owed'));
+      $('.qb-name',list.lastElementChild).focus();
+    });
+    form.addEventListener('click', e => {
+      if (!e.target.matches('.qb-sign')) return;
+      const el = e.target.nextElementSibling;
+      const amount = el.value.trim() || (el.closest('.qb-row').dataset.index === '-1' ? '' : el.placeholder);
+      el.value = amount.startsWith('-') ? amount.slice(1) : '-' + amount;
+      el.focus();
+    });
+    form.addEventListener('keydown', e => {
+      if (e.key !== 'Enter' || !e.target.matches('input')) return;
+      const inputs = $$('input',form);
+      const next = inputs[inputs.indexOf(e.target)+1];
+      if (next) { e.preventDefault(); next.focus(); }
+    });
+    form.addEventListener('submit', ev => {
+      ev.preventDefault();
+      const show = (msg, input) => {
+        alert.textContent = msg;
+        alert.hidden = false;
+        if (input) { input.setAttribute('aria-invalid','true'); input.focus(); }
+        alert.scrollIntoView({block:'center'});
+      };
+      for (const el of $$('[aria-invalid]',form)) el.removeAttribute('aria-invalid');
+      if (readKey(STORE_KEY) !== original) return show('Your planner changed elsewhere. Cancel and reopen the planner before saving.');
+      const rows = $$('.qb-row',form).map(el => ({
+        el, index:Number(el.dataset.index), owed:el.dataset.owed === '1',
+        name:$('.qb-name',el)?.value || '', text:$('.qb-value',el).value
+      }));
+      const result = balanceChanges(data.accounts,rows,new Date().toISOString());
+      if (result.message) {
+        const row = result.row;
+        return show(result.message, $(result.field === 'name' ? '.qb-name' : '.qb-value',row.el));
+      }
+      if (!result.changes) { closeSheet(); return; }
+      const next = { ...data, accounts:result.accounts };
+      if (!persist(next)) return show('Storage is full or blocked. No changes saved.');
+      data = next;
+      closeSheet();
+      render();
+      toast(result.changes === 1 ? 'Balance updated' : result.changes + ' balances updated');
+    });
+    if (typeof dlg.showModal === 'function') dlg.showModal(); else dlg.setAttribute('open','');
+    dlg.scrollTop = 0;
+  }
 
   function editAccount(id) {
     const a = id ? find('accounts', id) : null;
@@ -1222,12 +1408,15 @@
         { name: 'type', label: 'Type', type: 'select', options: Object.entries(ACCOUNT_TYPES) },
         { name: 'balance', label: 'Balance', type: 'signed', required: true, hint: 'Use a minus sign for an overdrawn balance.' },
         { name: 'limit', label: 'Limit (optional)', type: 'money', hint: 'Credit limit or arranged overdraft.' },
-        { name: 'include', label: 'Count in Money totals', type: 'checkbox', hint: 'Counted balances are the starting figure for "left after" in the 30-day list.' }
+        { name: 'include', label: 'Count in Money totals', type: 'checkbox', show: v => v.type !== 'owed', hint: 'Counted balances are the starting figure for "left after" in the 30-day list.' },
+        { name: '_owed', type: 'note', show: v => v.type === 'owed', text: 'Enter what you owe as a positive amount. Only scheduled repayments affect the forecast.' }
       ],
       values: a || { name: '', type: 'current', balance: '', limit: null, include: true },
       onSave(v) {
         const rec = a || { id: uid() };
-        Object.assign(rec, { name: v.name, type: v.type, balance: round2(v.balance), limit: v.limit == null ? null : round2(v.limit), include: !!v.include });
+        if (v.type === 'owed' && v.balance < 0) return 'Enter a positive amount owed, or zero.';
+        if (!a || rec.balance !== round2(v.balance)) rec.balanceAt = new Date().toISOString();
+        Object.assign(rec, { name: v.name, type: v.type, balance: round2(v.balance), limit: v.limit == null ? null : round2(v.limit), include: v.type !== 'owed' && !!v.include });
         if (!a) data.accounts.push(rec);
       },
       onDelete: a ? () => removeById('accounts', a.id) : null,
@@ -1691,6 +1880,7 @@
       case 'week-prev': shiftWeek(-1); break;
       case 'week-next': shiftWeek(1); break;
       case 'week-today': ui.weekStart = mondayOf(today()); render(); break;
+      case 'quick-balances': openBalances(); break;
       case 'add-account': editAccount(null); break;
       case 'edit-account': editAccount(id); break;
       case 'add-debt': editDebt(null); break;

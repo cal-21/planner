@@ -4,7 +4,7 @@
    installed copies pick up the new files on their next launch. */
 'use strict';
 
-const CACHE_VERSION = 'v6';
+const CACHE_VERSION = 'v7';
 const CACHE_NAME = `planner-2027-${CACHE_VERSION}`;
 const ASSETS = [
   './',

@@ -868,6 +868,38 @@ dialog.sheet::backdrop { background: rgba(0, 0, 0, 0.4); }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
 @media (min-width: 900px) { .toast { bottom: 24px; } }
 
+/* Bulk editing on small screens, including iOS decimal keyboards. */
+.btn.quick-open { padding-inline: 11px; font-size: 14px; }
+.qb-form .sheet-body { padding-top: 12px; }
+.qb-intro, .qb-group p { margin: 0 0 10px; color: var(--muted); font-size: 14px; }
+.qb-intro { padding: 10px 12px; background: var(--accent-soft); border-radius: var(--radius); color: var(--text); }
+.qb-setup summary { color: var(--accent); font-weight: 600; cursor: pointer; padding: 10px 0; min-height: 44px; }
+.qb-setup label, .qb-setup p { font-size: 14px; color: var(--muted); }
+.qb-setup textarea { margin: 8px 0; font-size: 16px; }
+.qb-group { margin: 16px 0; padding: 0; min-width: 0; border: 0; }
+.qb-group legend { padding: 0; margin-bottom: 4px; font-weight: 700; font-size: 17px; }
+.qb-rows { padding: 0 10px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); }
+.qb-row { display: grid; grid-template-columns: minmax(0, 1fr) 44px minmax(100px, 37%); align-items: center; gap: 4px; padding: 9px 0; }
+.qb-row + .qb-row { border-top: 1px solid var(--line); }
+.qb-row[data-owed="1"] { grid-template-columns: minmax(0, 1fr) minmax(100px, 37%); gap: 10px; }
+.qb-row label { overflow-wrap: anywhere; font-size: 16px; font-weight: 600; }
+.qb-row label small { display: block; font-size: 12px; color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+.qb-row input[type="text"] { font-size: 16px; min-width: 0; padding: 9px 7px; scroll-margin-block: 94px; }
+.qb-row input.qb-value { text-align: right; font-variant-numeric: tabular-nums; }
+.qb-row input[aria-invalid] { border-color: var(--danger); }
+.qb-sign { border: 0; border-radius: 10px; color: var(--accent); background: var(--accent-soft); font-size: 20px; min-height: 44px; }
+.qb-group .link-btn { margin-top: 2px; }
+.qb-group + .qb-group { margin-top: 4px; }
+.qb-row input::placeholder { color: var(--muted); opacity: .88; }
+@media (max-width: 365px) {
+  .qb-form .sheet-body { padding-inline: 10px; }
+  .qb-rows { padding-inline: 6px; }
+  .qb-row input.qb-name { font-size: 16px; padding-inline: 4px; }
+  .btn.quick-open { font-size: 13px; padding-inline: 8px; }
+  .figure { min-width: 0; padding: 10px; }
+  .figure .value { font-size: 18px; overflow-wrap: anywhere; }
+}
+
 .noscript { padding: 24px; }
 
 .notice {
